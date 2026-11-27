@@ -1,7 +1,10 @@
+import base64
+import os
 import queue
 import re
 import subprocess
 import threading
+import tempfile
 import tkinter as tk
 import unicodedata
 from tkinter import messagebox, ttk
@@ -92,6 +95,7 @@ class App(tk.Tk):
 
         self.ui_q = queue.Queue()
         self.busy = False
+        self.force_admin = False
         self.buttons = []
         self.installed_all = []
         self.installed_dirty = True
@@ -170,6 +174,72 @@ class App(tk.Tk):
             self.log(s)
         return p.wait()
 
+    def show_output(self, text):
+        for line in text.splitlines():
+            s = line.strip()
+            if not s or s in "-\\|/" or "█" in s or "▒" in s:
+                continue
+            self.log(s)
+
+    def ask(self, title, msg):
+        """Pergunta ao usuário a partir da thread de trabalho."""
+        result = {}
+        ev = threading.Event()
+
+        def f():
+            result["v"] = messagebox.askyesno(title, msg)
+            ev.set()
+
+        self.ui(f)
+        ev.wait()
+        return result["v"]
+
+    def stream_admin(self, args):
+        """Roda o winget como administrador (o Windows pede permissão)."""
+        out_file = os.path.join(tempfile.gettempdir(), "winget_manager_out.txt")
+        try:
+            os.remove(out_file)
+        except OSError:
+            pass
+        cmdline = subprocess.list2cmdline(["winget"] + args) + f' > "{out_file}" 2>&1'
+        ps = (
+            "$ErrorActionPreference='Stop'; "
+            "try { $p = Start-Process cmd.exe -ArgumentList '/c','"
+            + cmdline.replace("'", "''")
+            + "' -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode } "
+            "catch { exit 1223 }"
+        )
+        enc = base64.b64encode(ps.encode("utf-16-le")).decode()
+        p = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        rc = p.returncode & 0xFFFFFFFF
+        if os.path.exists(out_file):
+            with open(out_file, encoding="utf-8", errors="replace") as f:
+                self.show_output(f.read())
+        elif rc == 1223:
+            self.log("✖ Permissão de administrador não concedida.")
+        return rc
+
+    def run_action(self, args):
+        """Normal primeiro; se falhar, oferece tentar como administrador."""
+        if self.force_admin:
+            self.log("🛡 Executando como administrador...")
+            return self.stream_admin(args)
+        rc = self.stream(args)
+        if rc != 0 and self.ask(
+            "Falhou",
+            "A ação falhou.\n\nTentar novamente como administrador?\n"
+            "O Windows vai pedir sua permissão.",
+        ):
+            self.log("🛡 Tentando como administrador...")
+            rc = self.stream_admin(args)
+        return rc
+
     def check_winget(self):
         def job():
             out = capture(["--version"]).strip()
@@ -213,6 +283,9 @@ class App(tk.Tk):
                     relief="flat", padding=8, font=("Segoe UI", 10, "bold"))
         s.map("Treeview.Heading", background=[("active", HOVER)])
 
+        s.configure("TCheckbutton", background=BG, foreground=MUTED, focuscolor=BG)
+        s.map("TCheckbutton", background=[("active", BG)],
+              indicatorcolor=[("selected", SEL), ("!selected", FIELD)])
         s.configure("Vertical.TScrollbar", background=ACCENT, troughcolor=PANEL,
                     borderwidth=0, arrowcolor=FG)
         s.configure("Horizontal.TProgressbar", background="#8a8a8f",
@@ -277,6 +350,11 @@ class App(tk.Tk):
         ttk.Label(row, textvariable=self.status, style="Muted.TLabel").pack(side="left")
         self.progress = ttk.Progressbar(row, mode="indeterminate", length=160)
         self.progress.pack(side="right")
+        self.admin_var = tk.BooleanVar(value=False)
+        self.admin_var.trace_add(
+            "write", lambda *a: setattr(self, "force_admin", self.admin_var.get()))
+        ttk.Checkbutton(row, text="Sempre executar como administrador",
+                        variable=self.admin_var).pack(side="right", padx=(0, 16))
 
         self.logbox = tk.Text(bottom, height=7, bg=PANEL, fg=MUTED, relief="flat",
                               font=("Consolas", 9), state="disabled", borderwidth=0,
@@ -374,7 +452,7 @@ class App(tk.Tk):
         def job():
             for name, pkg_id, *_ in items:
                 self.log(f"▶ Instalando {name} ({pkg_id})...")
-                rc = self.stream(["install", "--id", pkg_id, "--exact", "--silent",
+                rc = self.run_action(["install", "--id", pkg_id, "--exact", "--silent",
                                   "--accept-package-agreements",
                                   "--accept-source-agreements"])
                 self.log("✔ Concluído" if rc == 0 else f"✖ Falhou (código {rc})")
@@ -417,7 +495,7 @@ class App(tk.Tk):
         def job():
             for name, pkg_id, *_ in items:
                 self.log(f"▶ Desinstalando {name} ({pkg_id})...")
-                rc = self.stream(["uninstall", "--id", pkg_id, "--exact", "--silent",
+                rc = self.run_action(["uninstall", "--id", pkg_id, "--exact", "--silent",
                                   "--accept-source-agreements"])
                 self.log("✔ Concluído" if rc == 0 else f"✖ Falhou (código {rc})")
 
@@ -450,7 +528,7 @@ class App(tk.Tk):
         def job():
             for name, pkg_id, *_ in items:
                 self.log(f"▶ Atualizando {name} ({pkg_id})...")
-                rc = self.stream(["upgrade", "--id", pkg_id, "--exact", "--silent",
+                rc = self.run_action(["upgrade", "--id", pkg_id, "--exact", "--silent",
                                   "--accept-package-agreements",
                                   "--accept-source-agreements"])
                 self.log("✔ Concluído" if rc == 0 else f"✖ Falhou (código {rc})")
@@ -470,7 +548,7 @@ class App(tk.Tk):
 
         def job():
             self.log("▶ Atualizando todos os aplicativos...")
-            rc = self.stream(["upgrade", "--all", "--silent",
+            rc = self.run_action(["upgrade", "--all", "--silent",
                               "--accept-package-agreements",
                               "--accept-source-agreements"])
             self.log("✔ Concluído" if rc == 0 else f"✖ Terminou com código {rc}")
