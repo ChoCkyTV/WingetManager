@@ -23,7 +23,7 @@ jobs:
         run: pip install pyinstaller
 
       - name: Gerar o EXE
-        run: pyinstaller --onefile --noconsole --uac-admin --name WingetManager winget_gui.py
+        run: pyinstaller --onefile --noconsole --name WingetManager winget_gui.py
 
       - name: Guardar o EXE como artefato
         uses: actions/upload-artifact@v4
