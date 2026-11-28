@@ -3,23 +3,85 @@ import os
 import queue
 import re
 import subprocess
-import threading
+import sys
 import tempfile
+import threading
 import tkinter as tk
 import unicodedata
 from tkinter import messagebox, ttk
 
+import customtkinter as ctk
+from PIL import Image, ImageDraw, ImageFont
+
 CREATE_NO_WINDOW = 0x08000000
 
-# Paleta em tons de cinza escuro
-BG = "#1e1e1e"
-PANEL = "#252526"
-FIELD = "#2d2d30"
-HOVER = "#3c3c40"
-ACCENT = "#4a4a4f"
-SEL = "#5a5a60"
-FG = "#e0e0e0"
-MUTED = "#9a9a9a"
+
+def resource_path(name):
+    """Caminho de um arquivo empacotado (funciona no .exe e rodando o .py)."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+# ---------------------------------------------------------------- cores ---
+# Tons de cinza com fundo quente, no estilo do tema escuro do Claude
+BG = "#262624"        # fundo da janela
+FIELD = "#1f1e1d"     # fundo de campos, tabela e log
+CARD = "#2d2d2b"      # painéis
+BORDER = "#4b4a47"    # bordas
+BTN = "#3a3a38"       # botões
+BTN_HOVER = "#474745"
+SEL = "#55544f"       # linha selecionada
+GLOW = "#a8a6a0"      # borda da aba ativa
+FG = "#e8e6e1"
+MUTED = "#9b9a95"
+BAR = "#bdbbb4"       # preenchimento da barra de progresso
+TROUGH = "#3a3a38"
+
+
+# ------------------------------------------------------------- ícones ---
+def _icon_font_path():
+    fonts = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+    for name in ("segoeicons.ttf", "segmdl2.ttf"):
+        p = os.path.join(fonts, name)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+ICON_FONT = _icon_font_path()
+
+
+def icon(glyph, size=18, color=FG):
+    """Ícone (Segoe Fluent Icons / MDL2) como imagem. None se a fonte não existir."""
+    if not ICON_FONT:
+        return None
+    try:
+        s = size * 4
+        font = ImageFont.truetype(ICON_FONT, s)
+        img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+        ImageDraw.Draw(img).text((s / 2, s / 2), glyph, font=font, fill=color, anchor="mm")
+        return ctk.CTkImage(light_image=img, dark_image=img, size=(size, size))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def spinner_frames(n=24, size=26):
+    frames = []
+    s = size * 4
+    for i in range(n):
+        img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+        a = i * 360 / n
+        ImageDraw.Draw(img).arc((s * .12, s * .12, s * .88, s * .88), start=a, end=a + 270,
+                                fill=BAR, width=int(s * .1))
+        frames.append(ctk.CTkImage(light_image=img, dark_image=img, size=(size, size)))
+    return frames
+
+
+def idle_ring(size=26):
+    s = size * 4
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    ImageDraw.Draw(img).ellipse((s * .12, s * .12, s * .88, s * .88), outline="#55544f",
+                                width=int(s * .08))
+    return ctk.CTkImage(light_image=img, dark_image=img, size=(size, size))
 
 
 # ----------------------------------------------------------------- winget ---
@@ -84,14 +146,132 @@ def capture(args):
     return p.stdout
 
 
+SIZE_RE = re.compile(r"([\d.,]+)\s*(KB|MB|GB)\s*/\s*([\d.,]+)\s*(KB|MB|GB)", re.I)
+PCT_RE = re.compile(r"(\d{1,3})\s*%")
+UNITS = {"kb": 1, "mb": 1024, "gb": 1024 * 1024}
+
+
+def parse_progress(s):
+    """Extrai a fração (0..1) de linhas de progresso do winget."""
+    m = SIZE_RE.search(s)
+    if m:
+        try:
+            done = float(m.group(1).replace(",", ".")) * UNITS[m.group(2).lower()]
+            total = float(m.group(3).replace(",", ".")) * UNITS[m.group(4).lower()]
+            if total > 0:
+                return min(done / total, 1.0)
+        except ValueError:
+            pass
+    m = PCT_RE.search(s)
+    if m:
+        return min(int(m.group(1)), 100) / 100
+    return None
+
+
+# ------------------------------------------------------- tabela com check ---
+class CheckTree(ctk.CTkFrame):
+    OFF, ON = "☐", "☑"
+
+    def __init__(self, master, columns, on_double=None):
+        super().__init__(master, fg_color=FIELD, border_color=BORDER,
+                         border_width=1, corner_radius=10)
+        sc = self.winfo_fpixels("1i") / 96
+        self.rows = []
+        self.checked = set()
+        self.on_double = on_double
+
+        names = ["_c"] + [c for c, _ in columns]
+        self.tree = ttk.Treeview(self, columns=names, show="headings",
+                                 selectmode="extended", style="Dark.Treeview")
+        self.tree.heading("_c", text=self.OFF)
+        self.tree.column("_c", width=int(52 * sc), minwidth=int(52 * sc),
+                         stretch=False, anchor="center")
+        for name, width in columns:
+            self.tree.heading(name, text=name, anchor="center")
+            self.tree.column(name, width=int(width * sc), minwidth=int(60 * sc), anchor="w")
+
+        sb = ctk.CTkScrollbar(self, command=self.tree.yview, fg_color=FIELD,
+                              button_color="#4a4a47", button_hover_color="#5e5d59")
+        self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y", padx=(0, 4), pady=8)
+        self.tree.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
+        self.tree.bind("<Button-1>", self.on_click)
+        self.tree.bind("<Double-1>", self.on_dbl)
+
+    def on_click(self, e):
+        region = self.tree.identify_region(e.x, e.y)
+        col = self.tree.identify_column(e.x)
+        if region == "heading" and col == "#1":
+            self.toggle_all()
+            return "break"
+        if region == "cell" and col == "#1":
+            iid = self.tree.identify_row(e.y)
+            if iid:
+                self.toggle(iid)
+            return "break"
+        return None
+
+    def on_dbl(self, e):
+        if (self.on_double and self.tree.identify_region(e.x, e.y) == "cell"
+                and self.tree.identify_column(e.x) != "#1"):
+            self.on_double()
+
+    def refresh_header(self):
+        all_on = bool(self.rows) and len(self.checked) == len(self.rows)
+        self.tree.heading("_c", text=self.ON if all_on else self.OFF)
+
+    def toggle(self, iid):
+        if iid in self.checked:
+            self.checked.discard(iid)
+        else:
+            self.checked.add(iid)
+        self.tree.set(iid, "_c", self.ON if iid in self.checked else self.OFF)
+        self.refresh_header()
+
+    def toggle_all(self):
+        turn_on = len(self.checked) != len(self.rows)
+        self.checked = {str(i) for i in range(len(self.rows))} if turn_on else set()
+        for i in range(len(self.rows)):
+            self.tree.set(str(i), "_c", self.ON if turn_on else self.OFF)
+        self.refresh_header()
+
+    def fill(self, rows):
+        self.tree.delete(*self.tree.get_children())
+        self.rows = rows
+        self.checked = set()
+        for i, r in enumerate(rows):
+            self.tree.insert("", "end", iid=str(i), values=(self.OFF, *r))
+        self.refresh_header()
+
+    def selected(self):
+        """Linhas marcadas; se nenhuma estiver marcada, as linhas destacadas."""
+        if self.checked:
+            return [self.rows[int(i)] for i in sorted(self.checked, key=int)]
+        return [self.rows[int(i)] for i in self.tree.selection()]
+
+
 # -------------------------------------------------------------------- app ---
-class App(tk.Tk):
+TABS = (("install", "Instalar", "\ue896"),
+        ("uninstall", "Desinstalar", "\ue74d"),
+        ("update", "Update", "\ue895"))
+
+COLS = [("Nome", 320), ("ID", 320), ("Versão", 110), ("Origem", 100)]
+COLS_UPDATE = [("Nome", 320), ("ID", 320), ("Atual", 110), ("Disponível", 110)]
+
+
+class App(ctk.CTk):
     def __init__(self):
-        super().__init__()
+        ctk.set_appearance_mode("dark")
+        try:  # faz o Windows tratar como app próprio (ícone certo na barra de tarefas)
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "ChoCkyTV.WingetManager")
+        except Exception:  # noqa: BLE001
+            pass
+        super().__init__(fg_color=BG)
         self.title("Winget Manager")
-        self.geometry("1000x700")
-        self.minsize(840, 560)
-        self.configure(bg=BG)
+        self.geometry("980x880")
+        self.minsize(860, 720)
 
         self.ui_q = queue.Queue()
         self.busy = False
@@ -100,11 +280,51 @@ class App(tk.Tk):
         self.installed_all = []
         self.installed_dirty = True
         self.updates_dirty = True
+        self.indet = False
+        self.prog_range = (0.0, 1.0)
+        self.spin_i = 0
+        self.current_tab = None
+
+        self.admin_var = tk.BooleanVar(value=False)
+        self.admin_var.trace_add(
+            "write", lambda *a: setattr(self, "force_admin", self.admin_var.get()))
+        self.status = tk.StringVar(value="Pronto")
+        self.search_count = tk.StringVar()
+        self.installed_count = tk.StringVar()
+        self.update_count = tk.StringVar()
 
         self.setup_style()
         self.build()
         self.after(50, self.poll)
+        self.after(45, self.animate)
+        self.after(150, self.style_titlebar)
+        self.after(250, self.set_icon)  # o customtkinter troca o ícone no início
         self.after(300, self.check_winget)
+
+    def set_icon(self):
+        try:
+            self.iconbitmap(resource_path("icon.ico"))
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ---------- barra de título escura (Windows 10/11) ----------
+    def style_titlebar(self):
+        try:
+            import ctypes
+            self.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+            dwm = ctypes.windll.dwmapi
+
+            def setattr_(attr, value):
+                v = ctypes.c_int(value)
+                return dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), 4)
+
+            if setattr_(20, 1) != 0:
+                setattr_(19, 1)
+            setattr_(35, 0x00242626)  # cor da barra = BG (COLORREF 0x00BBGGRR)
+            setattr_(36, 0x00E1E6E8)  # cor do texto = FG
+        except Exception:  # noqa: BLE001
+            pass
 
     # ---------- infraestrutura ----------
     def poll(self):
@@ -127,15 +347,53 @@ class App(tk.Tk):
         self.logbox.see("end")
         self.logbox.configure(state="disabled")
 
+    def set_text(self, text):
+        self.status.set(text if len(text) <= 46 else text[:45] + "…")
+
+    def indeterminate(self):
+        if self.indet:
+            return
+        self.indet = True
+        self.pbar.configure(mode="indeterminate")
+        self.pbar.start()
+        self.pct.configure(text="")
+
+    def set_progress(self, frac):
+        base, span = self.prog_range
+        v = max(0.0, min(1.0, base + frac * span))
+        if self.indet:
+            self.pbar.stop()
+            self.pbar.configure(mode="determinate")
+            self.indet = False
+        self.pbar.set(v)
+        self.pct.configure(text=f"{int(v * 100)}%")
+
+    def begin_item(self, i, n, text):
+        self.prog_range = (i / n, 1 / n)
+        self.set_text(text)
+
+    def animate(self):
+        if self.busy:
+            self.spin_i = (self.spin_i + 1) % len(self.spin_frames)
+            self.spinner.configure(image=self.spin_frames[self.spin_i])
+        self.after(45, self.animate)
+
     def set_busy(self, busy, status=""):
         self.busy = busy
         for b in self.buttons:
-            b.state(["disabled"] if busy else ["!disabled"])
-        self.status.set(status)
+            b.configure(state="disabled" if busy else "normal")
         if busy:
-            self.progress.start(12)
+            self.prog_range = (0.0, 1.0)
+            self.set_text(status)
+            self.indeterminate()
         else:
-            self.progress.stop()
+            self.set_text("Pronto")
+            self.pbar.stop()
+            self.pbar.configure(mode="determinate")
+            self.indet = False
+            self.pbar.set(0)
+            self.pct.configure(text="")
+            self.spinner.configure(image=self.idle_img)
 
     def run_task(self, status, job, after=None):
         if self.busy:
@@ -169,7 +427,12 @@ class App(tk.Tk):
         )
         for line in p.stdout:
             s = line.strip()
-            if not s or s in "-\\|/" or "█" in s or "▒" in s:
+            if not s or s in "-\\|/":
+                continue
+            frac = parse_progress(s)
+            if frac is not None:
+                self.ui(self.set_progress, frac)
+            if "█" in s or "▒" in s or SIZE_RE.search(s) or re.fullmatch(r"\d+\s*%", s):
                 continue
             self.log(s)
         return p.wait()
@@ -177,7 +440,7 @@ class App(tk.Tk):
     def show_output(self, text):
         for line in text.splitlines():
             s = line.strip()
-            if not s or s in "-\\|/" or "█" in s or "▒" in s:
+            if not s or s in "-\\|/" or "█" in s or "▒" in s or SIZE_RE.search(s):
                 continue
             self.log(s)
 
@@ -196,6 +459,7 @@ class App(tk.Tk):
 
     def stream_admin(self, args):
         """Roda o winget como administrador (o Windows pede permissão)."""
+        self.ui(self.indeterminate)
         out_file = os.path.join(tempfile.gettempdir(), "winget_manager_out.txt")
         try:
             os.remove(out_file)
@@ -247,189 +511,172 @@ class App(tk.Tk):
 
         self.run_task("Verificando winget...", job)
 
-    # ---------- estilo ----------
+    # ---------- estilo da tabela ----------
     def setup_style(self):
+        sc = self.winfo_fpixels("1i") / 96
         s = ttk.Style(self)
         s.theme_use("clam")
-        s.configure(".", background=BG, foreground=FG, fieldbackground=FIELD,
+        s.layout("Dark.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+        s.configure("Dark.Treeview", background=FIELD, fieldbackground=FIELD,
+                    foreground=FG, rowheight=int(32 * sc), borderwidth=0,
                     font=("Segoe UI", 10))
-        s.configure("TFrame", background=BG)
-        s.configure("TLabel", background=BG, foreground=FG)
-        s.configure("Muted.TLabel", foreground=MUTED)
-        s.configure("Title.TLabel", font=("Segoe UI", 16, "bold"))
-
-        s.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(0, 0, 0, 0))
-        s.configure("TNotebook.Tab", background=PANEL, foreground=MUTED,
-                    padding=(30, 10), borderwidth=0, font=("Segoe UI", 10, "bold"))
-        s.map("TNotebook.Tab",
-              background=[("selected", ACCENT), ("active", HOVER)],
-              foreground=[("selected", "#ffffff"), ("active", FG)])
-
-        s.configure("TButton", background=ACCENT, foreground=FG, borderwidth=0,
-                    padding=(18, 8), focuscolor=ACCENT, font=("Segoe UI", 10, "bold"))
-        s.map("TButton",
-              background=[("disabled", PANEL), ("active", HOVER)],
-              foreground=[("disabled", "#6a6a6a")])
-
-        s.configure("TEntry", fieldbackground=FIELD, foreground=FG,
-                    insertcolor=FG, borderwidth=0, padding=8)
-
-        s.configure("Treeview", background=FIELD, fieldbackground=FIELD,
-                    foreground=FG, rowheight=28, borderwidth=0)
-        s.map("Treeview",
+        s.map("Dark.Treeview",
               background=[("selected", SEL)],
               foreground=[("selected", "#ffffff")])
-        s.configure("Treeview.Heading", background=PANEL, foreground=FG,
-                    relief="flat", padding=8, font=("Segoe UI", 10, "bold"))
-        s.map("Treeview.Heading", background=[("active", HOVER)])
+        s.configure("Dark.Treeview.Heading", background=CARD, foreground=FG,
+                    relief="flat", borderwidth=0, padding=(6, 9),
+                    font=("Segoe UI", 10, "bold"))
+        s.map("Dark.Treeview.Heading", background=[("active", BTN_HOVER)])
 
-        s.configure("TCheckbutton", background=BG, foreground=MUTED, focuscolor=BG)
-        s.map("TCheckbutton", background=[("active", BG)],
-              indicatorcolor=[("selected", SEL), ("!selected", FIELD)])
-        s.configure("Vertical.TScrollbar", background=ACCENT, troughcolor=PANEL,
-                    borderwidth=0, arrowcolor=FG)
-        s.configure("Horizontal.TProgressbar", background="#8a8a8f",
-                    troughcolor=PANEL, borderwidth=0)
-
-    # ---------- interface ----------
-    def make_button(self, parent, text, cmd):
-        b = ttk.Button(parent, text=text, command=cmd)
+    # ---------- construção da interface ----------
+    def make_button(self, parent, text, glyph, cmd, width=0):
+        b = ctk.CTkButton(parent, text=text, image=icon(glyph, 18), compound="left",
+                          command=cmd, height=40, corner_radius=8, border_width=1,
+                          border_color=BORDER, fg_color=BTN, hover_color=BTN_HOVER,
+                          text_color=FG, text_color_disabled="#6a6a66",
+                          font=("Segoe UI", 13), **({"width": width} if width else {}))
         self.buttons.append(b)
         return b
 
-    def make_tree(self, parent, cols):
-        wrap = ttk.Frame(parent)
-        wrap.pack(fill="both", expand=True, pady=(10, 0))
-        tree = ttk.Treeview(wrap, columns=[c for c, _ in cols],
-                            show="headings", selectmode="extended")
-        for name, width in cols:
-            tree.heading(name, text=name)
-            tree.column(name, width=width, anchor="w")
-        sb = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=sb.set)
-        tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        tree.rows = []
-        return tree
+    def make_entry(self, parent, placeholder):
+        return ctk.CTkEntry(parent, placeholder_text=placeholder, height=40,
+                            corner_radius=8, border_width=1, border_color=BORDER,
+                            fg_color=FIELD, text_color=FG,
+                            placeholder_text_color=MUTED, font=("Segoe UI", 13))
 
-    def fill(self, tree, rows, count_var):
-        tree.delete(*tree.get_children())
-        tree.rows = rows
-        for i, r in enumerate(rows):
-            tree.insert("", "end", iid=str(i), values=r)
-        count_var.set(f"{len(rows)} aplicativo(s)")
+    def make_panel(self, parent):
+        p = ctk.CTkFrame(parent, fg_color=CARD, border_color=BORDER,
+                         border_width=1, corner_radius=10)
+        p.pack(fill="x")
+        return p
 
-    def selected(self, tree):
-        return [tree.rows[int(i)] for i in tree.selection()]
+    def make_admin_check(self, parent):
+        return ctk.CTkCheckBox(parent, text="Sempre executar como administrador",
+                               variable=self.admin_var, checkbox_width=22,
+                               checkbox_height=22, corner_radius=5, border_width=2,
+                               border_color="#8a8984", fg_color="#6b6a65",
+                               hover_color="#55544f", checkmark_color="#ffffff",
+                               text_color=FG, font=("Segoe UI", 12))
 
     def build(self):
-        head = ttk.Frame(self, padding=(20, 16, 20, 6))
-        head.pack(fill="x")
-        ttk.Label(head, text="Winget Manager", style="Title.TLabel").pack(side="left")
+        ctk.CTkLabel(self, text="Winget Manager", font=("Segoe UI", 24, "bold"),
+                     text_color=FG).pack(anchor="w", padx=28, pady=(18, 10))
 
-        self.nb = ttk.Notebook(self)
-        self.nb.pack(fill="both", expand=True, padx=20, pady=(6, 0))
+        bar = ctk.CTkFrame(self, fg_color="transparent")
+        bar.pack(fill="x", padx=24)
+        self.tab_btns = {}
+        for key, label, glyph in TABS:
+            b = ctk.CTkButton(bar, text=label, image=icon(glyph, 20), compound="left",
+                              width=170, height=44, corner_radius=8, border_width=1,
+                              font=("Segoe UI", 14),
+                              command=lambda k=key: self.show_tab(k))
+            b.pack(side="left", padx=(0, 6))
+            self.tab_btns[key] = b
 
-        self.tab_install = ttk.Frame(self.nb, padding=14)
-        self.tab_uninstall = ttk.Frame(self.nb, padding=14)
-        self.tab_update = ttk.Frame(self.nb, padding=14)
-        self.nb.add(self.tab_install, text="INSTALAR")
-        self.nb.add(self.tab_uninstall, text="DESINSTALAR")
-        self.nb.add(self.tab_update, text="UPDATE")
-        self.nb.bind("<<NotebookTabChanged>>", self.on_tab)
+        pages = ctk.CTkFrame(self, fg_color="transparent")
+        pages.pack(fill="both", expand=True, padx=24, pady=(10, 0))
+        self.frames = {k: ctk.CTkFrame(pages, fg_color="transparent") for k, _, _ in TABS}
+        self.build_install(self.frames["install"])
+        self.build_uninstall(self.frames["uninstall"])
+        self.build_update(self.frames["update"])
 
-        self.build_install()
-        self.build_uninstall()
-        self.build_update()
+        # cartão de progresso
+        self.spin_frames = spinner_frames()
+        self.idle_img = idle_ring()
+        card = ctk.CTkFrame(self, fg_color=CARD, border_color=BORDER,
+                            border_width=1, corner_radius=10)
+        card.pack(fill="x", padx=24, pady=(12, 0))
+        self.spinner = ctk.CTkLabel(card, text="", image=self.idle_img, width=30)
+        self.spinner.pack(side="left", padx=(14, 6), pady=12)
+        ctk.CTkLabel(card, textvariable=self.status, width=330, anchor="w",
+                     text_color=FG, font=("Segoe UI", 13)).pack(side="left")
+        self.pct = ctk.CTkLabel(card, text="", width=60, anchor="e",
+                                text_color=FG, font=("Segoe UI", 16, "bold"))
+        self.pct.pack(side="right", padx=(8, 16))
+        self.pbar = ctk.CTkProgressBar(card, height=10, corner_radius=5,
+                                       fg_color=TROUGH, progress_color=BAR)
+        self.pbar.set(0)
+        self.pbar.pack(side="left", fill="x", expand=True, padx=(8, 0))
 
-        bottom = ttk.Frame(self, padding=(20, 10, 20, 14))
-        bottom.pack(fill="x")
-        row = ttk.Frame(bottom)
-        row.pack(fill="x")
-        self.status = tk.StringVar()
-        ttk.Label(row, textvariable=self.status, style="Muted.TLabel").pack(side="left")
-        self.progress = ttk.Progressbar(row, mode="indeterminate", length=160)
-        self.progress.pack(side="right")
-        self.admin_var = tk.BooleanVar(value=False)
-        self.admin_var.trace_add(
-            "write", lambda *a: setattr(self, "force_admin", self.admin_var.get()))
-        ttk.Checkbutton(row, text="Sempre executar como administrador",
-                        variable=self.admin_var).pack(side="right", padx=(0, 16))
+        self.logbox = ctk.CTkTextbox(self, height=130, fg_color=FIELD, border_color=BORDER,
+                                     border_width=1, corner_radius=10, text_color=MUTED,
+                                     font=("Consolas", 12), state="disabled")
+        self.logbox.pack(fill="x", padx=24, pady=(12, 20))
 
-        self.logbox = tk.Text(bottom, height=7, bg=PANEL, fg=MUTED, relief="flat",
-                              font=("Consolas", 9), state="disabled", borderwidth=0,
-                              padx=10, pady=8, insertbackground=FG)
-        self.logbox.pack(fill="x", pady=(8, 0))
+        self.show_tab("install")
 
-    def build_install(self):
-        top = ttk.Frame(self.tab_install)
-        top.pack(fill="x")
-        self.search_var = tk.StringVar()
-        entry = ttk.Entry(top, textvariable=self.search_var, font=("Segoe UI", 11))
-        entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
-        entry.bind("<Return>", lambda e: self.search())
-        entry.focus_set()
-        self.make_button(top, "Pesquisar", self.search).pack(side="left")
+    def build_install(self, parent):
+        top = self.make_panel(parent)
+        self.search_entry = self.make_entry(top, "Pesquisar pacotes...")
+        self.search_entry.pack(side="left", fill="x", expand=True, padx=(10, 8), pady=10)
+        self.search_entry.bind("<Return>", lambda e: self.search())
+        self.make_button(top, "Pesquisar", "\ue721", self.search).pack(
+            side="right", padx=(0, 10), pady=10)
 
-        self.search_count = tk.StringVar()
-        self.search_tree = self.make_tree(
-            self.tab_install,
-            [("Nome", 330), ("ID", 330), ("Versão", 120), ("Origem", 100)])
-        self.search_tree.bind("<Double-1>", lambda e: self.install_selected())
+        self.search_tree = CheckTree(parent, COLS, on_double=self.install_selected)
+        self.search_tree.pack(fill="both", expand=True, pady=(10, 0))
 
-        bar = ttk.Frame(self.tab_install)
+        bar = ctk.CTkFrame(parent, fg_color="transparent")
         bar.pack(fill="x", pady=(10, 0))
-        ttk.Label(bar, textvariable=self.search_count, style="Muted.TLabel").pack(side="left")
-        self.make_button(bar, "Instalar selecionado", self.install_selected).pack(side="right")
+        ctk.CTkLabel(bar, textvariable=self.search_count, text_color=MUTED).pack(side="left")
+        self.make_button(bar, "Instalar selecionado", "\ue768", self.install_selected).pack(side="right")
+        self.make_admin_check(bar).pack(side="right", padx=(0, 16))
 
-    def build_uninstall(self):
-        top = ttk.Frame(self.tab_uninstall)
-        top.pack(fill="x")
-        self.filter_var = tk.StringVar()
-        self.filter_var.trace_add("write", lambda *a: self.apply_filter())
-        ttk.Entry(top, textvariable=self.filter_var, font=("Segoe UI", 11)).pack(
-            side="left", fill="x", expand=True, padx=(0, 10))
-        self.make_button(top, "Atualizar lista", self.load_installed).pack(side="left")
+    def build_uninstall(self, parent):
+        top = self.make_panel(parent)
+        self.filter_entry = self.make_entry(top, "Filtrar aplicativos instalados...")
+        self.filter_entry.pack(side="left", fill="x", expand=True, padx=(10, 8), pady=10)
+        self.filter_entry.bind("<KeyRelease>", lambda e: self.apply_filter())
+        self.make_button(top, "Atualizar lista", "\ue895", self.load_installed).pack(
+            side="right", padx=(0, 10), pady=10)
 
-        self.installed_count = tk.StringVar()
-        self.installed_tree = self.make_tree(
-            self.tab_uninstall,
-            [("Nome", 330), ("ID", 330), ("Versão", 120), ("Origem", 100)])
+        self.installed_tree = CheckTree(parent, COLS)
+        self.installed_tree.pack(fill="both", expand=True, pady=(10, 0))
 
-        bar = ttk.Frame(self.tab_uninstall)
+        bar = ctk.CTkFrame(parent, fg_color="transparent")
         bar.pack(fill="x", pady=(10, 0))
-        ttk.Label(bar, textvariable=self.installed_count, style="Muted.TLabel").pack(side="left")
-        self.make_button(bar, "Desinstalar selecionado", self.uninstall_selected).pack(side="right")
+        ctk.CTkLabel(bar, textvariable=self.installed_count, text_color=MUTED).pack(side="left")
+        self.make_button(bar, "Desinstalar selecionado", "\ue74d", self.uninstall_selected).pack(side="right")
+        self.make_admin_check(bar).pack(side="right", padx=(0, 16))
 
-    def build_update(self):
-        top = ttk.Frame(self.tab_update)
-        top.pack(fill="x")
-        self.make_button(top, "Verificar atualizações", self.load_updates).pack(side="left")
+    def build_update(self, parent):
+        top = self.make_panel(parent)
+        self.make_button(top, "Verificar atualizações", "\ue895", self.load_updates).pack(
+            side="left", padx=10, pady=10)
 
-        self.update_count = tk.StringVar()
-        self.update_tree = self.make_tree(
-            self.tab_update,
-            [("Nome", 330), ("ID", 330), ("Atual", 120), ("Disponível", 120)])
+        self.update_tree = CheckTree(parent, COLS_UPDATE)
+        self.update_tree.pack(fill="both", expand=True, pady=(10, 0))
 
-        bar = ttk.Frame(self.tab_update)
+        bar = ctk.CTkFrame(parent, fg_color="transparent")
         bar.pack(fill="x", pady=(10, 0))
-        ttk.Label(bar, textvariable=self.update_count, style="Muted.TLabel").pack(side="left")
-        self.make_button(bar, "Atualizar todos", self.update_all).pack(side="right", padx=(10, 0))
-        self.make_button(bar, "Atualizar selecionado", self.update_selected).pack(side="right")
+        ctk.CTkLabel(bar, textvariable=self.update_count, text_color=MUTED).pack(side="left")
+        self.make_button(bar, "Atualizar todos", "\ue896", self.update_all).pack(side="right")
+        self.make_button(bar, "Atualizar selecionado", "\ue895", self.update_selected).pack(
+            side="right", padx=(0, 8))
+        self.make_admin_check(bar).pack(side="right", padx=(0, 16))
 
     # ---------- abas ----------
-    def on_tab(self, _event=None):
-        idx = self.nb.index("current")
+    def show_tab(self, key):
+        for k, f in self.frames.items():
+            f.pack_forget()
+            on = k == key
+            self.tab_btns[k].configure(
+                fg_color=BTN if on else CARD,
+                border_color=GLOW if on else BORDER,
+                text_color="#ffffff" if on else MUTED,
+                hover_color=BTN_HOVER)
+        self.frames[key].pack(fill="both", expand=True)
+        self.current_tab = key
         if self.busy:
             return
-        if idx == 1 and self.installed_dirty:
+        if key == "uninstall" and self.installed_dirty:
             self.load_installed()
-        elif idx == 2 and self.updates_dirty:
+        elif key == "update" and self.updates_dirty:
             self.load_updates()
 
     # ---------- instalar ----------
     def search(self):
-        q = self.search_var.get().strip()
+        q = self.search_entry.get().strip()
         if not q:
             return
 
@@ -437,25 +684,29 @@ class App(tk.Tk):
             out = capture(["search", q, "--accept-source-agreements"])
             rows = [(c[0], c[1], pick(c, 2), c[-1] if len(c) > 3 else "")
                     for c in parse_table(out)]
-            self.ui(self.fill, self.search_tree, rows, self.search_count)
+            self.ui(self.search_tree.fill, rows)
+            self.ui(self.search_count.set, f"{len(rows)} resultado(s)")
             if not rows:
                 self.log(f"Nenhum resultado para '{q}'.")
 
         self.run_task(f"Pesquisando '{q}'...", job)
 
     def install_selected(self):
-        items = self.selected(self.search_tree)
+        items = self.search_tree.selected()
         if not items:
-            messagebox.showinfo("Instalar", "Selecione um aplicativo na lista.")
+            messagebox.showinfo("Instalar", "Marque ou selecione um aplicativo na lista.")
             return
 
         def job():
-            for name, pkg_id, *_ in items:
+            n = len(items)
+            for i, (name, pkg_id, *_) in enumerate(items):
+                self.ui(self.begin_item, i, n, f"Instalando: {pkg_id}")
                 self.log(f"▶ Instalando {name} ({pkg_id})...")
                 rc = self.run_action(["install", "--id", pkg_id, "--exact", "--silent",
-                                  "--accept-package-agreements",
-                                  "--accept-source-agreements"])
+                                      "--accept-package-agreements",
+                                      "--accept-source-agreements"])
                 self.log("✔ Concluído" if rc == 0 else f"✖ Falhou (código {rc})")
+                self.ui(self.set_progress, 1.0)
 
         def after():
             self.installed_dirty = True
@@ -479,25 +730,29 @@ class App(tk.Tk):
         self.apply_filter()
 
     def apply_filter(self):
-        q = self.filter_var.get().strip().lower()
+        q = self.filter_entry.get().strip().lower()
         rows = [r for r in self.installed_all if q in r[0].lower() or q in r[1].lower()]
-        self.fill(self.installed_tree, rows, self.installed_count)
+        self.installed_tree.fill(rows)
+        self.installed_count.set(f"{len(rows)} aplicativo(s)")
 
     def uninstall_selected(self):
-        items = self.selected(self.installed_tree)
+        items = self.installed_tree.selected()
         if not items:
-            messagebox.showinfo("Desinstalar", "Selecione um aplicativo na lista.")
+            messagebox.showinfo("Desinstalar", "Marque ou selecione um aplicativo na lista.")
             return
         names = "\n".join(f"• {i[0]}" for i in items[:10])
         if not messagebox.askyesno("Desinstalar", f"Desinstalar o(s) aplicativo(s)?\n\n{names}"):
             return
 
         def job():
-            for name, pkg_id, *_ in items:
+            n = len(items)
+            for i, (name, pkg_id, *_) in enumerate(items):
+                self.ui(self.begin_item, i, n, f"Desinstalando: {pkg_id}")
                 self.log(f"▶ Desinstalando {name} ({pkg_id})...")
                 rc = self.run_action(["uninstall", "--id", pkg_id, "--exact", "--silent",
-                                  "--accept-source-agreements"])
+                                      "--accept-source-agreements"])
                 self.log("✔ Concluído" if rc == 0 else f"✖ Falhou (código {rc})")
+                self.ui(self.set_progress, 1.0)
 
         def after():
             self.updates_dirty = True
@@ -516,22 +771,25 @@ class App(tk.Tk):
 
     def set_updates(self, rows):
         self.updates_dirty = False
-        self.fill(self.update_tree, rows, self.update_count)
+        self.update_tree.fill(rows)
         self.update_count.set(f"{len(rows)} atualização(ões) disponível(is)")
 
     def update_selected(self):
-        items = self.selected(self.update_tree)
+        items = self.update_tree.selected()
         if not items:
-            messagebox.showinfo("Update", "Selecione um aplicativo na lista.")
+            messagebox.showinfo("Update", "Marque ou selecione um aplicativo na lista.")
             return
 
         def job():
-            for name, pkg_id, *_ in items:
+            n = len(items)
+            for i, (name, pkg_id, *_) in enumerate(items):
+                self.ui(self.begin_item, i, n, f"Atualizando: {pkg_id}")
                 self.log(f"▶ Atualizando {name} ({pkg_id})...")
                 rc = self.run_action(["upgrade", "--id", pkg_id, "--exact", "--silent",
-                                  "--accept-package-agreements",
-                                  "--accept-source-agreements"])
+                                      "--accept-package-agreements",
+                                      "--accept-source-agreements"])
                 self.log("✔ Concluído" if rc == 0 else f"✖ Falhou (código {rc})")
+                self.ui(self.set_progress, 1.0)
 
         def after():
             self.installed_dirty = True
@@ -547,10 +805,11 @@ class App(tk.Tk):
             return
 
         def job():
+            self.ui(self.set_text, "Atualizando todos os aplicativos...")
             self.log("▶ Atualizando todos os aplicativos...")
             rc = self.run_action(["upgrade", "--all", "--silent",
-                              "--accept-package-agreements",
-                              "--accept-source-agreements"])
+                                  "--accept-package-agreements",
+                                  "--accept-source-agreements"])
             self.log("✔ Concluído" if rc == 0 else f"✖ Terminou com código {rc}")
 
         def after():
@@ -561,9 +820,4 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
-    try:
-        import ctypes
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:  # noqa: BLE001
-        pass
     App().mainloop()
