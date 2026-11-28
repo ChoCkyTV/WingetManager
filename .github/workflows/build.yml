@@ -20,10 +20,10 @@ jobs:
           python-version: "3.12"
 
       - name: Instalar PyInstaller
-        run: pip install pyinstaller
+        run: pip install pyinstaller customtkinter pillow
 
       - name: Gerar o EXE
-        run: pyinstaller --onefile --noconsole --name WingetManager winget_gui.py
+        run: pyinstaller --onefile --noconsole --name WingetManager --icon icon.ico --add-data "icon.ico;." --collect-all customtkinter winget_gui.py
 
       - name: Guardar o EXE como artefato
         uses: actions/upload-artifact@v4
